@@ -504,14 +504,15 @@ create() {
   fi
 }
 
-# print the packages in dir $1, optionally only those newer than the file $2
+# print the packages in dir $1, optionally only those newer than the file $2;
+# version sorted so the newest of several versions is added last and wins
 find_pkgs() {
   local newer=()
   if [[ -n "$2" ]]; then
     newer=(-newer "$2")
   fi
   find "$1" -maxdepth 1 -type f -name '*.pkg.tar*' ! -name '*.sig' ! -name '*.log' \
-    "${newer[@]}" | sort
+    "${newer[@]}" | sort -V
 }
 
 # die unless $1 is an existing package archive
@@ -636,7 +637,31 @@ indexit() {
   acquire_repo_lock
   as_user cp -- "${files[@]}" "$REPO/"
   as_user repo-add "$REPO/$REPO_NAME.db.tar.gz" "${repo_pkgs[@]}"
+  prune_repo
   release_repo_lock
+}
+
+# delete package files in the repo the DB no longer serves (replaced versions,
+# other arches of the same version) so the dir matches what pacman can install;
+# only call after a successful repo-add, with the repo lock held
+prune_repo() {
+  local f
+  local -A served=()
+  while IFS= read -r f; do
+    served["$f"]=1
+  done < <(bsdtar -xOf "$REPO/$REPO_NAME.db.tar.gz" '*/desc' 2>/dev/null |
+    awk '/^%FILENAME%$/ { getline; print }')
+
+  # an unreadable DB must never look like an empty one
+  (( ${#served[@]} )) || return 0
+
+  while IFS= read -r -d '' f; do
+    if [[ -z "${served[${f##*/}]:-}" ]]; then
+      msg2 "Removing ${f##*/} which is no longer in the repo database"
+      rm -f -- "$f" "$f".sig
+    fi
+  done < <(find "$REPO" -maxdepth 1 -type f -name '*.pkg.tar*' \
+    ! -name '*.sig' ! -name '*.log' -print0)
 }
 
 logbuild() {
