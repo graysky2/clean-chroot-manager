@@ -1,4 +1,4 @@
-VERSION = 4.0
+VERSION = 4.1
 PN = clean-chroot-manager
 
 PREFIX ?= /usr
