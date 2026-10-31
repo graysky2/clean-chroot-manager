@@ -514,6 +514,13 @@ find_pkgs() {
     "${newer[@]}" | sort
 }
 
+# die unless $1 is an existing package archive
+check_pkg_file() {
+  [[ -f "$1" ]] || die "Package not found: $1"
+  [[ "$1" == *.pkg.tar || ( "$1" == *.pkg.tar.* && "$1" != *.sig && "$1" != *.log ) ]] ||
+    die "File does not appear to be a package archive: $1"
+}
+
 # makechrootpkg moves finished packages to PKGDEST from the user's makepkg
 # config, or to the current dir if that is unset
 pkgdest() {
@@ -546,9 +553,7 @@ build() {
   fi
 
   for pkg in "${INJECT_PKGS[@]}"; do
-    [[ -f "$pkg" ]] || die "Inject package not found: $pkg"
-    [[ "$pkg" == *.pkg.tar.* ]] ||
-      die "File does not appear to be a package archive: $pkg"
+    check_pkg_file "$pkg"
     args+=(-I "$pkg")
   done
 
@@ -589,8 +594,10 @@ sign_pkgs() {
   [[ -n "$GPGKEY" ]] || return 0
   local pkg
   for pkg in "$@"; do
-    rm -f "$pkg".sig
-    as_user gpg --detach-sign --use-agent -u "$GPGKEY" --no-armor "$pkg" &>/dev/null ||
+    # as the user so a package in a dir they can't write fails here instead
+    # of root deleting a signature that isn't ours
+    as_user rm -f -- "$pkg".sig
+    as_user gpg --detach-sign --use-agent -u "$GPGKEY" --no-armor -- "$pkg" &>/dev/null ||
       die "Failed to sign $pkg"
   done
 }
@@ -983,6 +990,8 @@ usage() {
   echo
   echo -e "${BOLD} --- LOCAL REPO ---${ALL_OFF}"
   echo -e "${BOLD}   a) Add packages in current dir to the local repo${ALL_OFF}"
+  echo -e "${BOLD}      Optionally append package(s) to add only those${ALL_OFF}"
+  echo -e "${BOLD}      e.g. ccm a foo.pkg.tar.zst ../bar/bar.pkg.tar.zst${ALL_OFF}"
   echo -e "${BOLD}   d) Delete selected packages in the local repo${ALL_OFF}"
   echo -e "${BOLD}   l) List packages in local repo${ALL_OFF}"
   echo
@@ -1003,8 +1012,16 @@ case "$1" in
   a)
     check_config
     check_gpgkey
-    msg2 "Attempting to add all *pkg.tar* files to local repo"
-    mapfile -t pkgs < <(find_pkgs "$PWD")
+    if (( $# > 1 )); then
+      pkgs=("${@:2}")
+      for pkg in "${pkgs[@]}"; do
+        check_pkg_file "$pkg"
+      done
+      msg2 "Attempting to add the given packages to local repo"
+    else
+      msg2 "Attempting to add all *pkg.tar* files to local repo"
+      mapfile -t pkgs < <(find_pkgs "$PWD")
+    fi
     sign_pkgs "${pkgs[@]}"
     indexit "${pkgs[@]}"
     ;;

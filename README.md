@@ -24,7 +24,7 @@ https://github.com/user-attachments/assets/7c725c66-666d-49b1-9b5a-f329378a5f2e
 ## Options
 | Command | Description |
 | :---: | --- |
-| a | Add packages in current dir to the local repo. |
+| a | Add packages in current dir to the local repo, or only the package files given as arguments. |
 | c | Create the chroot. |
 | cd | Create the chroot with distcc enabled (if you do not want to set up in the config file). |
 | `<n>` | Switch the active build slot to slot n |

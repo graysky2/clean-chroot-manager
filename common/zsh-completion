@@ -12,7 +12,7 @@ _ccm() {
            'R:repackage'
            'S:run makepkg in the but do not clean first'
            's:run makepkg'
-           'a:add packages in current dir to local repo'
+           'a:add packages in current dir (or given files) to local repo'
            'd:delete selected packages in the local repo'
            'l:list packages in the local repo'
            'p:preview settings'
