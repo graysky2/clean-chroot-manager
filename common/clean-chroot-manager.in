@@ -40,7 +40,7 @@ readonly ALL_OFF BOLD BLUE GREEN RED YELLOW
 ### End insert of Arch script
 
 # internal state; never inherit it from the environment
-unset CLEANIT RUNCHECK MAKEPKG_ARGS INJECT_PKGS MULTI_ROOT SLOTFILE INTERNAL_REPO TMP_PAC BUILD_MARKER LOCK_FD
+unset CLEANIT RUNCHECK MAKEPKG_ARGS INJECT_PKGS MULTI_ROOT SLOTFILE INTERNAL_REPO TMP_PAC BUILD_MARKER LOCK_FD CCM_TMP
 
 msg() {
   printf '%s==>%s%s %s%s\n' "$GREEN" "$ALL_OFF" "$BOLD" "$*" "$ALL_OFF"
@@ -59,24 +59,19 @@ die() {
   exit 1
 }
 
-# run a command as the invoking user without going through a shell
-as_user() {
-  runuser -u "$USER" -- "$@"
+# ccm runs as the user; only the commands that touch the chroot need root.
+# mkarchroot, arch-nspawn and makechrootpkg re-exec themselves through sudo.
+(( EUID != 0 )) ||
+  die "Run ccm as your regular user, not as root. It calls sudo itself when needed."
+
+as_root() {
+  sudo -- "$@"
 }
 
-if [[ -z "$SUDO_USER" ]]; then
-  if logname &>/dev/null; then
-    USER=$(logname)
-  fi
-elif [[ "$SUDO_USER" = "root" ]]; then
-  die "Cannot determine your username."
-else
-  USER="$SUDO_USER"
-fi
-
-user_info=$(getent passwd "$USER") || die "Cannot look up user $USER."
-IFS=: read -r _ _ user_uid _ _ HOMEDIR _ <<< "$user_info"
-XDG_RUNTIME_DIR="/run/user/$user_uid"
+USER=$(id -un)
+HOMEDIR=${HOME:-$(getent passwd "$USER" | cut -d: -f6)}
+[[ -d "$HOMEDIR" ]] || die "Cannot find the home dir of $USER."
+XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$EUID}"
 
 # allow user to override from cli thus using multiple files as needed
 XDG_CONFIG_HOME="${XDG_CONFIG_HOME:-$HOMEDIR/.config}"
@@ -86,15 +81,16 @@ CFGFILE=${CFGFILE:-$XDG_CONFIG_HOME/$PKG.conf}
 if ! command -v mkarchroot >/dev/null 2>&1; then
   die "devtools is required to use this script."
 fi
+if ! command -v sudo >/dev/null 2>&1; then
+  die "sudo is required to use this script."
+fi
+
+# scratch files live here and go away on exit
+CCM_TMP=$(mktemp -d -t ccm.XXXXXX) || die "Failed to create a temp dir."
 
 # everything that has to be undone on exit, however we get there
 cleanup() {
-  if [[ -n "$TMP_PAC" ]]; then
-    rm -f "$TMP_PAC"
-  fi
-  if [[ -n "$BUILD_MARKER" ]]; then
-    rm -f "$BUILD_MARKER"
-  fi
+  rm -rf "$CCM_TMP"
   # the kernel drops the lock when we exit; this also releases it for any
   # child that inherited the fd
   if [[ -n "$LOCK_FD" ]]; then
@@ -122,7 +118,6 @@ dir_empty() {
 }
 
 check_config() {
-  [[ $EUID -eq 0 ]] || die "This script must be called as root."
   [[ -f $SKEL ]] || die "$SKEL is missing. Reinstall this package to continue."
 
   if [[ ! -f "$CFGFILE" ]]; then
@@ -132,15 +127,16 @@ check_config() {
     echo
     echo -e "${BOLD} Edit this file before invoking $PKG again.${ALL_OFF}"
     echo -e "${BOLD}------------------------------------------------------------${ALL_OFF}"
-    as_user install -Dm644 "$SKEL" "$CFGFILE"
-    as_user sed -i "/^THREADS=/ s,9,$(( $(nproc --all) + 1 ))," "$CFGFILE"
+    install -Dm644 "$SKEL" "$CFGFILE"
+    sed -i "/^THREADS=/ s,9,$(( $(nproc --all) + 1 ))," "$CFGFILE"
     exit 0
   fi
 
   . "$CFGFILE"
 
   # parse config file for correctness
-  [[ -d "$CHROOTPATH" ]] || mkdir -p "$CHROOTPATH" ||
+  # the dir itself is made when the chroot is created
+  [[ "$CHROOTPATH" == /?* ]] ||
     die "Invalid CHROOTPATH defined in $CFGFILE"
 
   [[ "$THREADS" =~ ^[0-9]+$ ]] ||
@@ -153,7 +149,7 @@ check_config() {
   # make sure we have a dir with correct permissions for ccache to use
   if [[ -n ${CCACHE_DIR+x} ]]; then
     [[ -d "$CCACHE_DIR" ]] || die "Invalid CCACHE_DIR defined in $CFGFILE"
-    as_user test -w "$CCACHE_DIR" ||
+    [[ -w "$CCACHE_DIR" ]] ||
       die "User $USER has no write permissions on $CCACHE_DIR"
   fi
 
@@ -162,8 +158,9 @@ check_config() {
     # note that we still have to modify pacman.conf to add a line for the repo
     # but only after it is populated with packages which is in the indexit function
     REPO="${REPO%/}"
-    [[ -d "$REPO" ]] || mkdir "$REPO"
-    as_user test -w "$REPO" ||
+    [[ -d "$REPO" ]] || mkdir "$REPO" 2>/dev/null ||
+      die "Cannot create $REPO. Create it and make it writable by $USER."
+    [[ -w "$REPO" ]] ||
       die "User $USER has no write permissions on $REPO"
   else
     # internal repo lives inside each slot's chroot so use_slot sets it
@@ -174,10 +171,10 @@ check_config() {
 
   BUILDLOG="${BUILDLOG:-$HOMEDIR/ccm-build.log}"
   if [[ ! -f "$BUILDLOG" ]]; then
-    printf 'Date\tPackage\tTime\n' | as_user tee "$BUILDLOG" >/dev/null ||
+    ( printf 'Date\tPackage\tTime\n' > "$BUILDLOG" ) 2>/dev/null ||
       die "User $USER has no write permissions to BUILDLOG $BUILDLOG"
   fi
-  as_user test -w "$BUILDLOG" ||
+  [[ -w "$BUILDLOG" ]] ||
     die "User $USER has no write permissions to BUILDLOG $BUILDLOG"
 
   # without MAX_ROOTS there is a single slot and no slot file
@@ -192,10 +189,25 @@ check_config() {
   fi
 
   CHROOTPATH_BASE="$CHROOTPATH"
+  fix_slot_perms
   if [[ -n "$MULTI_ROOT" ]]; then
     reconcile_slots
   fi
   use_slot "$(active_slot)"
+}
+
+# sudo applies the user's umask, so with 027 or 077 a slot dir made by sudo
+# (or by older versions that ran as root) can be root-owned and closed to
+# the user, which hides the chroot from every check
+fix_slot_perms() {
+  local s path
+  for (( s=1; s<=MAX_ROOTS; s++ )); do
+    path=$(slot_path "$s")
+    if [[ -d "$path" && ! ( -r "$path" && -x "$path" ) ]]; then
+      msg2 "Making $path accessible to $USER..."
+      as_root chmod 755 -- "$path"
+    fi
+  done
 }
 
 check_chroot() {
@@ -222,7 +234,7 @@ active_slot() {
 
 set_active_slot() {
   [[ -n "$SLOTFILE" ]] || return 0
-  echo "$1" | as_user tee "$SLOTFILE" >/dev/null
+  echo "$1" > "$SLOTFILE"
 }
 
 # slot 1 uses CHROOTPATH as-is; slot n becomes CHROOTPATH-n
@@ -334,18 +346,21 @@ build_elapsed() {
   echo "${etime// /}"
 }
 
-# rewrite a file in place by piping it through a filter command
-filter_file() {
-  local file=$1 tmp
-  shift
-  tmp=$(mktemp "$file.XXXXXX")
-  if ! "$@" < "$file" > "$tmp"; then
-    rm -f "$tmp"
-    die "Failed to update $file"
+# replace root-owned file $2 with the contents of $1 using mode $3; the
+# new file is written next to it first so the swap is atomic
+install_as_root() {
+  if ! as_root install -D -m "$3" -o root -g root -- "$1" "$2.ccm-new"; then
+    die "Failed to update $2"
   fi
-  chmod --reference="$file" "$tmp"
-  chown --reference="$file" "$tmp"
-  mv -f "$tmp" "$file"
+  as_root mv -f -- "$2.ccm-new" "$2" || die "Failed to update $2"
+}
+
+# rewrite a root-owned file by piping it through a filter command
+filter_file() {
+  local file=$1 tmp="$CCM_TMP/filter"
+  shift
+  "$@" < "$file" > "$tmp" || die "Failed to update $file"
+  install_as_root "$tmp" "$file" "$(stat -c %a "$file")"
 }
 
 # true if makepkg in the chroot at $1 would build with BUILDENV option $2;
@@ -370,8 +385,7 @@ buildenv_enabled() {
 # ccm's settings for makepkg in the chroot live in a drop-in so the
 # makepkg.conf from pacman, devtools or the user is never edited
 write_makepkg_dropin() {
-  local dir="$CHROOTPATH/root/etc/makepkg.conf.d"
-  mkdir -p "$dir"
+  local tmp="$CCM_TMP/ccm.conf"
   {
     echo "# Generated by clean-chroot-manager"
     if [[ -n "$RUNDISTCC" ]]; then
@@ -384,13 +398,14 @@ write_makepkg_dropin() {
     if [[ -n "$PKGEXT" ]]; then
       printf 'PKGEXT=%q\n' "$PKGEXT"
     fi
-  } > "$dir/ccm.conf"
+  } > "$tmp"
+  install_as_root "$tmp" "$CHROOTPATH/root/etc/makepkg.conf.d/ccm.conf" 644
 }
 
 # keep the copy makechrootpkg builds in on the same pacman.conf as root
 sync_pacman_conf() {
   if [[ -f "$CHROOTPATH/$USER/etc/pacman.conf" ]]; then
-    cp "$CHROOTPATH/root/etc/pacman.conf" "$CHROOTPATH/$USER/etc/pacman.conf"
+    as_root cp -- "$CHROOTPATH/root/etc/pacman.conf" "$CHROOTPATH/$USER/etc/pacman.conf"
   fi
 }
 
@@ -445,7 +460,10 @@ set_testing() {
 
 create() {
   chroot_exists && die "Working directory $CHROOTPATH already exists."
-  mkdir -p "$CHROOTPATH" || die "Failed to create $CHROOTPATH"
+  if [[ ! -d "$CHROOTPATH" ]]; then
+    mkdir -p "$CHROOTPATH" 2>/dev/null || as_root install -d -m 755 -- "$CHROOTPATH" ||
+      die "Failed to create $CHROOTPATH"
+  fi
 
   local pkgs=('base-devel') mkargs=()
 
@@ -461,8 +479,7 @@ create() {
   elif [[ -f /etc/pacman.conf ]]; then
     # with pacman 7.0.0 having a setting of 'DownloadUser = alpm' in /etc/pacman.conf
     # will cause the creation of the chroot to break so this is a hacky fix
-    TMP_PAC=$(mktemp)
-    chmod 644 "$TMP_PAC"
+    TMP_PAC="$CCM_TMP/pacman.conf"
     sed '/DownloadUser = alpm/d' /etc/pacman.conf > "$TMP_PAC"
     mkargs+=(-C "$TMP_PAC")
   fi
@@ -485,23 +502,22 @@ create() {
   write_makepkg_dropin
 
   # make the empty dir for an internal repo in root's copy of the chroot
-  # note that we still have to modify pacman.conf to add a line for the repo
-  # but only after it is populated with packages which is in the indexit function
   if [[ ! -d "$REPO" ]]; then
-    mkdir "$REPO"
-    chown "$USER" "$REPO"
+    as_root install -d -o "$USER" -- "$REPO"
   fi
   # pacman 7.0.0 requires alpm gid for local repos
   if [[ $(stat -c %G "$REPO") != alpm ]]; then
-    chown -R :alpm "$REPO"
+    as_root chown -R :alpm -- "$REPO"
   fi
-  as_user test -w "$REPO" ||
+  [[ -w "$REPO" ]] ||
     die "User $USER has no write permissions on $REPO"
 
-  # if we are using an external repo and if it has a db, add it to pacman.conf if not do nothing
-  if [[ -z "$INTERNAL_REPO" && -f "$REPO/$REPO_NAME.db.tar.gz" ]]; then
-    add_local_repo
+  # seed an empty db and list the repo now, while sudo is still warm, so
+  # adding packages after a long build never needs root
+  if [[ ! -f "$REPO/$REPO_NAME.db.tar.gz" ]]; then
+    repo-add -q "$REPO/$REPO_NAME.db.tar.gz"
   fi
+  add_local_repo
 }
 
 # print the packages in dir $1, optionally only those newer than the file $2;
@@ -527,7 +543,7 @@ check_pkg_file() {
 pkgdest() {
   local dest
   # shellcheck disable=SC2016
-  dest=$(as_user bash -c 'source /usr/share/makepkg/util/config.sh &&
+  dest=$(bash -c 'source /usr/share/makepkg/util/config.sh &&
     load_makepkg_config &>/dev/null; printf "%s" "$PKGDEST"' 2>/dev/null || true)
   if [[ -n "$dest" && -d "$dest" ]]; then
     echo "$dest"
@@ -572,7 +588,8 @@ build() {
     env+=(PACKAGER="$PACKAGER" MAKEFLAGS="-j$THREADS")
   fi
 
-  BUILD_MARKER=$(mktemp)
+  BUILD_MARKER="$CCM_TMP/build-marker"
+  : > "$BUILD_MARKER"
   start=$EPOCHSECONDS
   env "${env[@]}" nice -n 19 makechrootpkg "${args[@]}" -r "$CHROOTPATH" -- "${postargs[@]}" ||
     exit 1
@@ -595,10 +612,8 @@ sign_pkgs() {
   [[ -n "$GPGKEY" ]] || return 0
   local pkg
   for pkg in "$@"; do
-    # as the user so a package in a dir they can't write fails here instead
-    # of root deleting a signature that isn't ours
-    as_user rm -f -- "$pkg".sig
-    as_user gpg --detach-sign --use-agent -u "$GPGKEY" --no-armor -- "$pkg" &>/dev/null ||
+    rm -f -- "$pkg".sig
+    gpg --detach-sign --use-agent -u "$GPGKEY" --no-armor -- "$pkg" &>/dev/null ||
       die "Failed to sign $pkg"
   done
 }
@@ -606,11 +621,10 @@ sign_pkgs() {
 # test that the defined key can sign before doing any real work
 check_gpgkey() {
   [[ -n "$GPGKEY" ]] || return 0
-  local tmp ok=1
-  tmp=$(as_user mktemp)
-  as_user gpg --detach-sign --use-agent -u "$GPGKEY" --no-armor "$tmp" &>/dev/null || ok=0
-  rm -f "$tmp" "$tmp".sig
-  (( ok )) || die "Invalid GPGKEY defined."
+  local tmp="$CCM_TMP/gpgtest"
+  : > "$tmp"
+  gpg --detach-sign --use-agent -u "$GPGKEY" --no-armor "$tmp" &>/dev/null ||
+    die "Invalid GPGKEY defined."
 }
 
 # copy the given package files (and signatures) to the repo and index them
@@ -621,9 +635,7 @@ indexit() {
 
   msg2 "Adding packages to chroot repo..."
 
-  # external repos with db files are already setup when we made the chroot
-  # but for internal repos, if this is the first time a package has been built,
-  # append the local repo to the chroot's pacman.conf
+  # create lists the repo; this only catches chroots made by older versions
   add_local_repo
 
   for pkg in "$@"; do
@@ -635,8 +647,8 @@ indexit() {
   done
 
   acquire_repo_lock
-  as_user cp -- "${files[@]}" "$REPO/"
-  as_user repo-add "$REPO/$REPO_NAME.db.tar.gz" "${repo_pkgs[@]}"
+  cp -- "${files[@]}" "$REPO/"
+  repo-add "$REPO/$REPO_NAME.db.tar.gz" "${repo_pkgs[@]}"
   prune_repo
   release_repo_lock
 }
@@ -673,8 +685,7 @@ logbuild() {
   # Two slots can finish a build nearly simultaneously; serialise the append
   # with the repo lock so lines are never interleaved in the build log.
   acquire_repo_lock
-  printf '%s\t%s\t%s\n' "$(date +%c)" "$base-$ver" "$BUILD_TIME" |
-    as_user tee -a "$BUILDLOG" >/dev/null
+  printf '%s\t%s\t%s\n' "$(date +%c)" "$base-$ver" "$BUILD_TIME" >> "$BUILDLOG"
   release_repo_lock
 }
 
@@ -778,7 +789,7 @@ deletepkgs() {
       # Orphaned older versions on disk will not have a db_key hit, so their
       # pkgname resolves empty and we skip repo-remove, preserving the current
       # DB entry for the newer version.
-      as_user repo-remove -q "$REPO/$REPO_NAME.db.tar.gz" "$pkgname" || true
+      repo-remove -q "$REPO/$REPO_NAME.db.tar.gz" "$pkgname" || true
     fi
 
     rm -f "$f" "$f".sig
@@ -787,7 +798,7 @@ deletepkgs() {
 }
 
 nuke() {
-  wipe_dir "$CHROOTPATH"
+  wipe_dir "$CHROOTPATH" as_root
 
   # If a non-default slot was just nuked, silently reset to slot 1
   if [[ -n "$MULTI_ROOT" && "$SLOT" -gt 1 ]]; then
@@ -811,7 +822,7 @@ nukeallpkgs() {
 
   acquire_repo_lock
   if (( ${#names[@]} )); then
-    as_user repo-remove -q "$REPO/$REPO_NAME.db.tar.gz" "${!names[@]}" || true
+    repo-remove -q "$REPO/$REPO_NAME.db.tar.gz" "${!names[@]}" || true
   fi
   for f in "${tarfiles[@]}"; do
     rm -f "$f" "$f".sig
@@ -935,23 +946,25 @@ subvolume_delete_recursive() {
     if ! subvolume_delete_recursive "$subvol"; then
       return 1
     fi
-  done < <(find "$1" -mindepth 1 -xdev -depth -inum 256 -print0)
-  if ! btrfs subvolume delete "$1" &>/dev/null; then
+  done < <(as_root find "$1" -mindepth 1 -xdev -depth -inum 256 -print0)
+  if ! as_root btrfs subvolume delete "$1" &>/dev/null; then
     error "Unable to delete subvolume $1"
     return 1
   fi
   return 0
 }
 
-# delete the contents of a dir, removing any btrfs subvolumes first
+# delete the contents of a dir, removing any btrfs subvolumes first;
+# any further args are a command prefix for rm, e.g. as_root
 wipe_dir() {
-  local i
-  for i in "${1:?}"/*; do
+  local i dir=${1:?}
+  shift
+  for i in "$dir"/*; do
     [[ -e "$i" || -L "$i" ]] || continue
     if [[ -d "$i" ]]; then
       subvolume_delete_recursive "$i" || exit 1
     fi
-    rm -rf "$i"
+    "$@" rm -rf -- "$i"
   done
 }
 
