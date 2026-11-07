@@ -94,9 +94,9 @@ u
 Update the packages within the chroot. The equivalent of `pacman \fB-Syu\fP` in the chroot.
 .SH TIPS
 .IP \(bu 3
-Earlier versions of ccm had to be run through sudo. Drop any alias like alias ccm='sudo ccm' since ccm now refuses to run as root.
+Earlier versions of ccm had to be run through sudo. Drop any alias like alias ccm='sudo ccm' since ccm now refuses to run as root. A sudoers rule that only allowed /usr/bin/ccm no longer works either; the user needs regular sudo rights. ccm also honors XDG_CONFIG_HOME now, so if yours is not ~/.config, move clean-chroot-manager.conf and ccm.slot there.
 .IP \(bu 3
-ccm may ask for your sudo password during a run. A long build can outlast the sudo credential cache (5 minutes by default), so expect a second prompt after the build if ccm has to add the local repo to the chroot's pacman.conf, which happens the first time a package is added to it. Raising timestamp_timeout in sudoers avoids this.
+ccm asks for your sudo password when it creates, updates or nukes a chroot, toggles [*\fB-testing\fP], or starts a build. Avoid NOPASSWD rules for the tools ccm runs through sudo (mkarchroot, arch-nspawn, makechrootpkg, rm and others): they can modify any file on the system, so such a rule amounts to passwordless root.
 .IP \(bu 3
 If you have multiple PCs on your LAN, consider having them help you compile via distcc which is supported within ccm. See $XDG_CONFIG_HOME/clean-chroot-manager.conf for setup instructions.
 .IP \(bu 3

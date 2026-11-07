@@ -19,7 +19,7 @@ Here's a short video showing how ccm can be used to build two packages at the sa
 https://github.com/user-attachments/assets/7c725c66-666d-49b1-9b5a-f329378a5f2e
 
 ## Setup
-`$XDG_CONFIG_HOME/clean-chroot-manager.conf` will be created on the first invocation of ccm and contains all user managed settings. Edit this file prior to running ccm a second time. Make sure the user running ccm has sudo rights to execute `/usr/bin/clean-chroot-manager` or `/usr/bin/ccm`.
+`$XDG_CONFIG_HOME/clean-chroot-manager.conf` will be created on the first invocation of ccm and contains all user managed settings. Edit this file prior to running ccm a second time. Run ccm as your regular user, never as root or through sudo. ccm calls sudo itself for the steps that need root: creating, updating, building in and nuking the chroot, and editing files inside it. The user running ccm therefore needs sudo rights.
 
 ## Options
 | Command | Description |
@@ -42,44 +42,41 @@ https://github.com/user-attachments/assets/7c725c66-666d-49b1-9b5a-f329378a5f2e
 ## Example Usage
 Create a gcchroot under the path defined in the aforementioned config file:
 ```
-$ sudo ccm c
+$ ccm c
 ```
 
 Attempt to build the package in the gcchroot. If successful, the package will be added to a local repo so that it will be available for use as a dependency for building other packages:
 ```
  $ cd /path/to/PKGBUILD
- $ sudo ccm s
+ $ ccm s
 ```
 
 Build with one or more pre-built packages installed into the chroot first (useful for AUR dependencies not yet in the local repo):
 ```
- $ sudo ccm s /scratch/foo-1.0-1-x86_64.pkg.tar.zst
- $ sudo ccm s /scratch/foo-1.0-1-x86_64.pkg.tar.zst /scratch/bar-2.1-1-x86_64.pkg.tar.zst
+ $ ccm s /scratch/foo-1.0-1-x86_64.pkg.tar.zst
+ $ ccm s /scratch/foo-1.0-1-x86_64.pkg.tar.zst /scratch/bar-2.1-1-x86_64.pkg.tar.zst
 ```
 
 List out the contents of the chroot's local repo assuming something has been built. Useful to see what is present:
 ```
- $ sudo ccm l
+ $ ccm l
 ```
 Deletes everything under the top level of the chroot effectively removing it from the system:
 ```
- $ sudo ccm n
+ $ ccm n
 ```
 
 Create a second build slot and switch between them:
 ```
-$ sudo ccm c        # creates slot 2, switches to it automatically
-$ sudo ccm 1        # switch back to slot 1
-$ sudo ccm 2        # switch to slot 2
-$ sudo ccm p        # preview state of all slots
+$ ccm c        # creates slot 2, switches to it automatically
+$ ccm 1        # switch back to slot 1
+$ ccm 2        # switch to slot 2
+$ ccm p        # preview state of all slots
 ```
 
 ## Tips
-* Since ccm requires sudo rights, consider making an alias for invoking it as such in your ~/.bashrc or the like. For example:
-
-```
- alias ccm='sudo ccm'
-```
+* Earlier versions of ccm had to be run through sudo. Drop any alias like `alias ccm='sudo ccm'` since ccm now refuses to run as root. A sudoers rule that only allowed `/usr/bin/ccm` no longer works either; the user needs regular sudo rights. ccm also honors `XDG_CONFIG_HOME` now, so if yours is not `~/.config`, move `clean-chroot-manager.conf` and `ccm.slot` there.
+* ccm asks for your sudo password when it creates, updates or nukes a chroot, toggles [*-testing], or starts a build. Avoid NOPASSWD rules for the tools ccm runs through sudo (`mkarchroot`, `arch-nspawn`, `makechrootpkg`, `rm` and others): they can modify any file on the system, so such a rule amounts to passwordless root.
 * If you have multiple PCs on your LAN, consider having them help you compile via distcc which is supported within ccm. See `$XDG_CONFIG_HOME/clean-chroot-manager.conf` for setup instructions.
 * To maintain multiple independent build environments (e.g. one with [testing] enabled and one without or simply building two packages at the same time), set `MAX_ROOTS=2` or higher in the config file. If `REPO` is defined, all slots share that single local repo; otherwise each slot keeps its own internal repo inside its chroot. Use `ccm <n>` to switch between them and `ccm p` to see the state of each. Note that on a tmpfs, slots cleared by a reboot will be detected automatically and the active slot will reset to the lowest one still present.
 * If your machine has lots of memory, consider locating the chroot to tmpfs to avoid disk usage/minimize access times. One way is to simply define a directory to mount as tmpfs like so in `/etc/fstab`:
