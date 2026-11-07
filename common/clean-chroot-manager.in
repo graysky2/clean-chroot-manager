@@ -524,17 +524,18 @@ create() {
   if [[ ! -d "$REPO" ]]; then
     as_root install -d -o "$USER" -- "$REPO"
   fi
-  # pacman 7.0.0 requires alpm gid for local repos
-  if [[ $(stat -c %G "$REPO") != alpm ]]; then
-    as_root chown -R :alpm -- "$REPO"
-  fi
   [[ -w "$REPO" ]] ||
     die "User $USER has no write permissions on $REPO"
+  # pacman in the chroot may read the repo as its DownloadUser
+  if (( (8#$(stat -c %a "$REPO") & 8#5) != 8#5 )); then
+    chmod a+rx -- "$REPO" || die "Cannot make $REPO world-readable."
+  fi
 
   # seed an empty db and list the repo now, while sudo is still warm, so
   # adding packages after a long build never needs root
   if [[ ! -f "$REPO/$REPO_NAME.db.tar.gz" ]]; then
     repo-add -q "$REPO/$REPO_NAME.db.tar.gz"
+    chmod a+r -- "$REPO/$REPO_NAME".{db,files}.tar.gz
   fi
   add_local_repo
 }
@@ -648,7 +649,7 @@ check_gpgkey() {
 
 # copy the given package files (and signatures) to the repo and index them
 indexit() {
-  local pkg files=() repo_pkgs=()
+  local pkg files=() repo_pkgs=() repo_files=()
   (( $# )) || die "No packages found to add to local repo."
   [[ -d "$REPO" ]] || die "Local repo $REPO does not exist. Create the chroot first."
 
@@ -664,10 +665,16 @@ indexit() {
     fi
     repo_pkgs+=("$REPO/${pkg##*/}")
   done
+  for pkg in "${files[@]}"; do
+    repo_files+=("$REPO/${pkg##*/}")
+  done
 
   acquire_repo_lock
   cp -- "${files[@]}" "$REPO/"
   repo-add "$REPO/$REPO_NAME.db.tar.gz" "${repo_pkgs[@]}"
+  # pacman in the chroot may read the repo as its DownloadUser, so a
+  # restrictive umask must not leave the db or packages unreadable
+  chmod a+r -- "${repo_files[@]}" "$REPO/$REPO_NAME".{db,files}.tar.gz
   prune_repo
   release_repo_lock
 }
