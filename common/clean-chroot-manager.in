@@ -296,11 +296,28 @@ check_runtime_dir() {
     die "$XDG_RUNTIME_DIR does not exist. Is $USER logged in?"
 }
 
+# versions that ran as root left root-owned locks in the runtime dir; the
+# user owns that dir, so a lock they cannot write is stale and is replaced
+clear_stale_lock() {
+  local fd
+  [[ ! -e "$1" || -w "$1" ]] && return 0
+  # an older ccm may still be running and holding it
+  if [[ -r "$1" ]] && exec {fd}<"$1"; then
+    if ! flock -n "$fd"; then
+      exec {fd}<&-
+      die "$1 is held by another ccm. Try again when it is done."
+    fi
+    exec {fd}<&-
+  fi
+  rm -f -- "$1" || die "Cannot replace stale lock $1"
+}
+
 acquire_repo_lock() {
   # No-op for single-root users; only needed when slots can run concurrently
   [[ -n "$MULTI_ROOT" ]] || return 0
 
   check_runtime_dir
+  clear_stale_lock "$XDG_RUNTIME_DIR/ccm-repo.lock"
   exec {REPO_LOCK_FD}>"$XDG_RUNTIME_DIR/ccm-repo.lock"
   if ! flock -w 90 "$REPO_LOCK_FD"; then
     exec {REPO_LOCK_FD}>&-
@@ -318,6 +335,7 @@ release_repo_lock() {
 
 acquire_build_lock() {
   check_runtime_dir
+  clear_stale_lock "$CCM_LOCK"
   # open without truncating so a failed attempt keeps the holder's pid
   exec {LOCK_FD}>>"$CCM_LOCK"
   if ! flock -n "$LOCK_FD"; then
@@ -333,7 +351,8 @@ acquire_build_lock() {
 build_elapsed() {
   local lock fd pid etime
   lock=$(slot_lock "$1")
-  [[ -f "$lock" ]] || return 1
+  # a lock we cannot open is stale, so no build is running
+  [[ -f "$lock" && -w "$lock" ]] || return 1
   exec {fd}>>"$lock"
   if flock -n "$fd"; then
     exec {fd}>&-
